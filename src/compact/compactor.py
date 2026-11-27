@@ -2,9 +2,9 @@
 
 Safety rules:
   - only partitions older than the watermark are touched (the streaming job may still be writing the rest)
-  - new files are written under a temporary name and renamed into place; the old files are removed only
-    after every new file exists, so a crash leaves either the old set or the old set plus finished new files,
-    never a partition with data missing
+  - new files are written first, then the manifest is switched to them in one atomic replace, and only then
+    are the old files deleted. A reader that follows the manifest sees the old files or the new ones, never
+    both and never neither. A reader that just lists the directory has no such guarantee (see bench).
   - a marker file records the compaction, so re-running it is a no-op
 """
 from __future__ import annotations
@@ -24,11 +24,19 @@ def partition_stats(part: Path) -> dict:
 
 
 def compact_partition(part: Path, target_rows: int = 2_000_000, sort_by: str | None = None,
-                      row_group_rows: int = 100_000) -> dict:
+                      row_group_rows: int = 100_000, crash_before_swap: bool = False) -> dict:
+    from compact.manifest import Manifest
+    manifest = Manifest(part.parent)
     marker = part / "_COMPACTED"
     if marker.exists():
         return {"partition": part.name, "skipped": "already compacted"}
-    old = sorted(part.glob("*.parquet"))
+    # files left by a run that crashed before switching the manifest: nobody reads them, so remove them.
+    # Safe only because this partition is closed (behind the watermark) and nothing else writes here.
+    live = {part.parent / f for f in manifest.load().get(part.name, [])}
+    orphans = [f for f in part.glob("*.parquet") if f not in live]
+    for f in orphans:
+        f.unlink()
+    old = sorted(live)
     table = ds.dataset([str(f) for f in old], format="parquet").to_table()
     if sort_by:
         table = table.take(pc.sort_indices(table, sort_keys=[(sort_by, "ascending")]))
@@ -39,11 +47,14 @@ def compact_partition(part: Path, target_rows: int = 2_000_000, sort_by: str | N
         final = part / f"compacted-{i:03d}.parquet"
         os.replace(tmp, final)
         new.append(final)
-    for f in old:  # only after all new files are in place
+    if crash_before_swap:
+        raise RuntimeError("simulated crash: new files written, manifest not switched, old files not deleted")
+    manifest.swap(part.name, [f.relative_to(part.parent).as_posix() for f in new])
+    for f in old:  # only once the manifest no longer points at them
         f.unlink()
     marker.write_text(json.dumps({"from_files": len(old), "to_files": len(new), "rows": table.num_rows,
                                   "sorted_by": sort_by}))
-    return {"partition": part.name, "from_files": len(old), "to_files": len(new)}
+    return {"partition": part.name, "from_files": len(old), "to_files": len(new), "orphans_removed": len(orphans)}
 
 
 def compact(root: str | Path, watermark_hour: int, **kw) -> list[dict]:

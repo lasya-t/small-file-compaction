@@ -23,13 +23,19 @@ def micro_batch(rng, rows: int, hour: int, batch: int) -> pa.Table:
 def land(root: str | Path, hours: int = 24, batches_per_hour: int = 120, rows_per_batch: int = 800,
          seed: int = 0) -> dict:
     """One file every 30 seconds, for each hour: the small-files problem in miniature."""
+    from compact.manifest import Manifest
     rng = np.random.default_rng(seed)
     root = Path(root)
+    manifest = Manifest(root)
     n = 0
     for h in range(hours):
         part = root / f"hour={h:02d}"
         part.mkdir(parents=True, exist_ok=True)
+        files = []
         for b in range(batches_per_hour):
-            pq.write_table(micro_batch(rng, rows_per_batch, h, b), part / f"part-{b:05d}.parquet")
+            f = part / f"part-{b:05d}.parquet"
+            pq.write_table(micro_batch(rng, rows_per_batch, h, b), f)
+            files.append(f.relative_to(root).as_posix())
             n += 1
+        manifest.add(part.name, files)
     return {"files": n, "rows": n * rows_per_batch}
